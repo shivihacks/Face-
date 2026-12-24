@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>FaceSense AI</title>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;700&family=Manrope:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#050a14;--glass:rgba(18,34,58,.6);--line:rgba(80,190,255,.22);--neon:#39ff88;--blue:#35b8ff;--text:#e8f4ff;--dim:#8ca6c2}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100dvh;background:radial-gradient(900px 500px at 80% -10%,#0d2b52,transparent),var(--bg);color:var(--text);font:15px/1.5 Manrope,system-ui,sans-serif;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom))}
+.app{max-width:1200px;margin:auto;display:grid;gap:12px}
+header{display:flex;justify-content:space-between;align-items:center;gap:8px}
+h1{font:700 1.5rem 'Chakra Petch',sans-serif}
+#status{font-size:.85rem;color:var(--dim)}
+.glass{background:var(--glass);border:1px solid var(--line);border-radius:16px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+main{display:grid;gap:12px}
+.stage{position:relative;height:66dvh;min-height:340px;overflow:hidden;background:#02060d}
+.stage.live{border-color:var(--neon);box-shadow:0 0 28px rgba(57,255,136,.18)}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.mirror{transform:scaleX(-1)}
+.overlay{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;text-align:center;padding:24px;color:var(--dim)}
+.overlay[hidden]{display:none}
+#loader{background:rgba(2,6,13,.8);color:var(--text)}
+.spin{width:48px;height:48px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--neon);animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.controls{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+button{font:700 1rem 'Chakra Petch',sans-serif;padding:14px 6px;border-radius:12px;border:1px solid var(--blue);background:rgba(53,184,255,.1);color:var(--text);cursor:pointer;transition:.2s}
+button.primary{background:var(--neon);border-color:var(--neon);color:#03130a}
+button:hover:enabled{transform:translateY(-2px);box-shadow:0 6px 20px rgba(53,184,255,.25)}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#error{display:none;padding:12px 14px;border-color:#ff6b7a;color:#ffd5da}
+aside{padding:18px;display:grid;gap:16px;align-content:start}
+.label{color:var(--dim);font-size:.85rem}
+#emotion{font:700 2rem/1.2 'Chakra Petch',sans-serif;color:var(--neon)}
+.bar{height:8px;border-radius:8px;background:#0b1b30;overflow:hidden;margin-top:5px}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--blue),var(--neon));transition:width .15s}
+.row{display:flex;justify-content:space-between;gap:10px}
+.row b{text-align:right}
+.note{font-size:.8rem;color:var(--dim)}
+@media(min-width:850px){main{grid-template-columns:1fr 320px}.stage{height:calc(100dvh - 180px)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header><h1>FaceSense AI</h1><span id="status" role="status">Camera off</span></header>
+  <div id="error" class="glass" role="alert"></div>
+  <main>
+    <section>
+      <div class="stage glass" id="stage">
+        <video id="video" playsinline muted autoplay></video>
+        <canvas id="canvas"></canvas>
+        <div class="overlay" id="idle">Press Start camera and allow access.<br>Video is processed on your device and isn’t uploaded by this app.</div>
+        <div class="overlay" id="loader" hidden><div class="spin"></div><span id="loadText"></span></div>
+      </div>
+      <div class="controls" style="margin-top:10px">
+        <button class="primary" id="start">Start camera</button>
+        <button id="switch" disabled>Switch camera</button>
+        <button id="stop" disabled>Stop camera</button>
+      </div>
+    </section>
+    <aside class="glass">
+      <div><div class="label">Estimated facial expression</div><div id="emotion">—</div></div>
+      <div><div class="row"><span>Smile intensity</span><b id="smile">0%</b></div><div class="bar"><i id="smileBar"></i></div></div>
+      <div><div class="row"><span>Expression score</span><b id="score">—</b></div><div class="bar"><i id="scoreBar"></i></div></div>
+      <div class="row"><span>Face</span><b id="face">No face detected</b></div>
+      <div class="row"><span>Faces in view</span><b id="count">0</b></div>
+      <div class="row"><span>Tracking</span><b id="track">Stopped</b></div>
+      <div class="row"><span>Detection confidence</span><b>Not reported by model</b></div>
+      <div class="row"><span>FPS</span><b id="fps">0</b></div>
+      <p class="note">Expression results are rough estimates from visible facial movement. They don’t show what someone actually feels or their mental state. The panel follows the largest face; each face gets its own label.</p>
+    </aside>
+  </main>
+</div>
+<script type="module">
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const $=id=>document.getElementById(id);
+const video=$('video'),canvas=$('canvas'),ctx=canvas.getContext('2d');
+let FL,landmarker,draw,stream,raf,session=0,facing='user',lastTime=-1,smooth=[],frames=0,fpsStart=0;
+
+// Nose and cheek contours (MediaPipe has no built-in connector sets for these)
+const PATHS=[
+ [168,6,197,195,5,4,1,19,94,2],
+ [98,64,48,115,220,45,4,275,440,344,278,294,327,326,2,97,98],
+ [116,123,147,213,192,214,212],
+ [345,352,376,433,416,434,432]
+];
+
+async function loadModel(){
+  if(landmarker)return;
+  const lib=await import(CDN+'/vision_bundle.mjs');
+  FL=lib.FaceLandmarker;
+  const files=await lib.FilesetResolver.forVisionTasks(CDN+'/wasm');
+  const make=delegate=>FL.createFromOptions(files,{
+    baseOptions:{modelAssetPath:MODEL,delegate},
+    runningMode:'VIDEO',numFaces:4,outputFaceBlendshapes:true,
+    minFaceDetectionConfidence:.5,minFacePresenceConfidence:.5,minTrackingConfidence:.5
+  });
+  try{landmarker=await make('GPU')}catch{landmarker=await make('CPU')}
+  draw=new lib.DrawingUtils(ctx);
+}
+
+const loading=text=>{$('loader').hidden=!text;$('loadText').textContent=text||''};
+const showError=msg=>{$('error').textContent=msg||'';$('error').style.display=msg?'block':'none'};
+
+function release(){
+  cancelAnimationFrame(raf);
+  stream?.getTracks().forEach(t=>t.stop());
+  stream=null;video.srcObject=null;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  smooth=[];lastTime=-1;
+}
+
+function stop(){
+  session++;release();loading();
+  $('start').disabled=false;$('switch').disabled=$('stop').disabled=true;
+  $('idle').hidden=false;$('stage').classList.remove('live');
+  $('status').textContent='Camera off';$('track').textContent='Stopped';$('fps').textContent='0';
+  panel(null,0);
+}
+
+async function start(){
+  const id=++session;
+  release();showError();
+  $('start').disabled=$('switch').disabled=true;$('stop').disabled=false;
+  $('idle').hidden=true;$('track').textContent='Starting';
+  try{
+    if(!navigator.mediaDevices?.getUserMedia){
+      throw new Error('This browser can’t open the camera here. Open the page over HTTPS or localhost in Chrome, Safari, Edge or Firefox.');
+    }
+    loading('Waiting for camera permission…');
+    const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}}});
+    if(id!==session){s.getTracks().forEach(t=>t.stop());return}
+    stream=s;video.srcObject=s;
+    await video.play();
+    const track=s.getVideoTracks()[0];
+    const mirrored=track.getSettings().facingMode!=='environment';
+    video.classList.toggle('mirror',mirrored);canvas.classList.toggle('mirror',mirrored);
+    track.onended=()=>{if(id===session){stop();showError('The camera disconnected. Press Start camera to reconnect.')}};
+    loading('Loading face model (first time may take a moment)…');
+    await loadModel();
+    if(id!==session)return;
+    loading();
+    $('switch').disabled=false;$('stage').classList.add('live');
+    $('status').textContent=mirrored?'Live, front camera':'Live, back camera';
+    frames=0;fpsStart=performance.now();
+    loop(id);
+  }catch(e){
+    if(id!==session)return;
+    stop();
+    const messages={
+      NotAllowedError:'Camera permission was blocked. Allow camera access in your browser’s site settings, then press Start camera again.',
+      NotFoundError:'No camera was found. Connect one and try again.',
+      NotReadableError:'The camera is busy or unavailable. Close other apps using it and try again.',
+      OverconstrainedError:'This camera doesn’t support the requested settings.'
+    };
+    showError(messages[e.name]||(stream?'':'Could not start: ')+(e.message||e)+' Check your internet connection if the model failed to load.');
+  }
+}
+
+function classify(shapes){
+  const b={};shapes.forEach(c=>b[c.categoryName]=c.score);
+  const av=n=>((b[n+'Left']||0)+(b[n+'Right']||0))/2;
+  const clamp=v=>Math.max(0,Math.min(1,v));
+  const smile=av('mouthSmile'),brow=((b.browInnerUp||0)+av('browOuterUp'))/2,jaw=b.jawOpen||0;
+  const s={
+    Smiling:clamp(smile*1.35),
+    Surprised:clamp(brow*.8+jaw*.6+av('eyeWide')*.8),
+    'Sad-looking':clamp(av('mouthFrown')*2.5+(b.mouthShrugLower||0)*.35+(b.browInnerUp||0)*.3*(1-jaw)-smile),
+    'Angry-looking':clamp(av('browDown')*1.1+av('noseSneer')*.7+av('mouthPress')*.4-smile)
+  };
+  s.Neutral=clamp(1-Math.max(...Object.values(s))*1.3);
+  return {scores:s,smile:clamp(smile)};
+}
+
+function path(points,ids){
+  ctx.beginPath();
+  ids.forEach((i,n)=>ctx[n?'lineTo':'moveTo'](points[i].x*canvas.width,points[i].y*canvas.height));
+  ctx.stroke();
+}
+
+function render(result){
+  if(canvas.width!==video.videoWidth||canvas.height!==video.videoHeight){
+    canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+  }
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  const u=Math.max(1,canvas.width/640);
+  // Order faces left to right so smoothing stays with the same person
+  const faces=result.faceLandmarks.map((p,i)=>({p,shapes:result.faceBlendshapes[i]?.categories||[]}))
+    .sort((a,b)=>a.p[1].x-b.p[1].x);
+  if(faces.length!==smooth.length)smooth=[];
+  smooth.length=faces.length;
+  let main=null,area=0;
+  faces.forEach(({p,shapes},i)=>{
+    const now=classify(shapes),old=smooth[i]||now;
+    for(const k in now.scores)now.scores[k]=old.scores[k]*.7+now.scores[k]*.3;
+    now.smile=old.smile*.7+now.smile*.3;
+    smooth[i]=now;
+    let [label,score]=Object.entries(now.scores).sort((a,b)=>b[1]-a[1])[0];
+    if(label!=='Neutral'&&score<.3){label='Neutral';score=now.scores.Neutral}
+    ctx.shadowBlur=0;
+    draw.drawConnectors(p,FL.FACE_LANDMARKS_TESSELATION,{color:'rgba(57,255,136,.28)',lineWidth:.6*u});
+    ctx.shadowColor='#39ff88';ctx.shadowBlur=6*u;
+    for(const key of ['FACE_OVAL','LEFT_EYE','RIGHT_EYE','LEFT_EYEBROW','RIGHT_EYEBROW','LIPS'])
+      draw.drawConnectors(p,FL['FACE_LANDMARKS_'+key],{color:'#39ff88',lineWidth:1.7*u});
+    ctx.strokeStyle='#39ff88';ctx.lineWidth=1.4*u;
+    PATHS.forEach(ids=>path(p,ids));
+    ctx.shadowBlur=0;ctx.fillStyle='#aaffd0';
+    for(const q of p){ctx.fillRect(q.x*canvas.width-u/2,q.y*canvas.height-u/2,u,u)}
+    for(const key of ['LEFT_IRIS','RIGHT_IRIS'])
+      draw.drawConnectors(p,FL['FACE_LANDMARKS_'+key],{color:'#35b8ff',lineWidth:1.5*u});
+    // Label, flipped back so it reads correctly on a mirrored preview
+    ctx.save();
+    ctx.translate(p[10].x*canvas.width,Math.max(24*u,p[10].y*canvas.height-12*u));
+    if(canvas.classList.contains('mirror'))ctx.scale(-1,1);
+    ctx.font=`700 ${15*u}px 'Chakra Petch',sans-serif`;ctx.textAlign='center';
+    const w=ctx.measureText(label).width+16*u;
+    ctx.fillStyle='rgba(5,10,20,.8)';ctx.fillRect(-w/2,-18*u,w,24*u);
+    ctx.fillStyle='#39ff88';ctx.fillText(label,0,0);
+    ctx.restore();
+    const xs=p.map(q=>q.x),ys=p.map(q=>q.y);
+    const size=(Math.max(...xs)-Math.min(...xs))*(Math.max(...ys)-Math.min(...ys));
+    if(size>area){area=size;main={label,score,smile:now.smile}}
+  });
+  panel(main,faces.length);
+  $('track').textContent=faces.length?'Tracking':'Searching';
+}
+
+function panel(f,n){
+  const smile=f?Math.round(f.smile*100):0,score=f?Math.round(f.score*100):0;
+  $('face').textContent=f?'Face detected':'No face detected';
+  $('count').textContent=n;
+  $('emotion').textContent=f?f.label:'—';
+  $('smile').textContent=smile+'%';$('smileBar').style.width=smile+'%';
+  $('score').textContent=f?score+'%':'—';$('scoreBar').style.width=score+'%';
+}
+
+function loop(id){
+  if(id!==session)return;
+  try{
+    if(video.readyState>=2&&video.currentTime!==lastTime){
+      lastTime=video.currentTime;
+      render(landmarker.detectForVideo(video,performance.now()));
+      frames++;
+    }
+    const t=performance.now();
+    if(t-fpsStart>=1000){$('fps').textContent=Math.round(frames*1000/(t-fpsStart));frames=0;fpsStart=t}
+  }catch(e){
+    stop();landmarker?.close();landmarker=null;
+    showError('Face tracking stopped: '+e.message+' Press Start camera to retry.');
+    return;
+  }
+  raf=requestAnimationFrame(()=>loop(id));
+}
+
+$('start').onclick=start;
+$('stop').onclick=()=>{stop();showError()};
+$('switch').onclick=()=>{facing=facing==='user'?'environment':'user';start()};
+addEventListener('pagehide',stop);
+</script>
+</body>
+</html>
